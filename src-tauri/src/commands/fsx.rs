@@ -84,6 +84,47 @@ pub fn fs_read(path: String) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("读取失败 {}: {}", path, e))
 }
 
+/// 读成 data URI：预览里的图标、插图都是工程内的相对文件，
+/// 预览 iframe 是 srcdoc，相对路径解析不到工程目录，只能内联进来。
+#[tauri::command]
+pub fn fs_read_uri(path: String) -> Result<String, String> {
+    let p = Path::new(&path);
+    let bytes = std::fs::read(p).map_err(|e| format!("读取失败 {}: {}", path, e))?;
+    let mime = match p
+        .extension()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+        .as_str()
+    {
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        _ => "application/octet-stream",
+    };
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len() * 4 / 3 + 32);
+    out.push_str("data:");
+    out.push_str(mime);
+    out.push_str(";base64,");
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    Ok(out)
+}
+
 /// 文件版本指纹：修改时间（ms）+ 字节数。前端用来判断磁盘内容是否被外部改动过。
 #[derive(Serialize, Clone, Copy)]
 pub struct FileStat {

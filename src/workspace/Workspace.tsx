@@ -82,6 +82,40 @@ export function Workspace({ projectDir, initialFile, onOpenTarget, onExit }: Pro
   /* 预览样例数据：工程里放 preview.json 或 .float/preview.json，
      填 {{占位}}、给图片内嵌地址、标横屏/竖屏。没有这个文件就按默认 16:9 空数据预览。 */
   const [previewData, setPreviewData] = useState<CuiPreviewData | undefined>(undefined);
+  /* 预览行为脚本 preview.js：业务写在 TypeScript（bridge.ts）的工程，靠它让点击真的动起来 */
+  const [previewBehavior, setPreviewBehavior] = useState<string | undefined>(undefined);
+  /* 工程内资源缓存：同一个图标在多个文件/多次输入里只读一次 */
+  const assetCacheRef = useRef<Record<string, string>>({});
+  const assetBaseRef = useRef<string | null>(null);
+  const resolveAsset = useCallback(async (rel: string): Promise<string | null> => {
+    if (!isTauri()) return null;
+    const key = rel.replace(/^\/+/, '');
+    const cache = assetCacheRef.current;
+    if (cache[key] !== undefined) return cache[key] || null;
+    /* 资源根不一定等于工程根：FangBox 的 .cui 在 src/ui，图标在项目根的 public/。
+       先认定过一次就固定；没认定过就沿目录往上找 5 层，public/ 优先。 */
+    const bases: string[] = [];
+    if (assetBaseRef.current) bases.push(assetBaseRef.current);
+    {
+      let dir = projectDir.replace(/\\/g, '/').replace(/\/+$/, '');
+      for (let i = 0; i < 5 && dir; i++) {
+        for (const b of [`${dir}/public/`, `${dir}/`]) if (!bases.includes(b)) bases.push(b);
+        const up = dir.replace(/\/[^/]+$/, '');
+        if (up === dir) break;
+        dir = up;
+      }
+    }
+    for (const base of bases) {
+      try {
+        const uri = await api.fsReadUri(base + key);
+        cache[key] = uri;
+        assetBaseRef.current = base;
+        return uri;
+      } catch { /* 换下一个位置 */ }
+    }
+    cache[key] = '';
+    return null;
+  }, [projectDir]);
   useEffect(() => {
     let alive = true;
     const root = projectDir.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -95,6 +129,21 @@ export function Workspace({ projectDir, initialFile, onOpenTarget, onExit }: Pro
         } catch { /* 没这个文件就继续找下一个 */ }
       }
       if (alive) setPreviewData(undefined);
+    })();
+    return () => { alive = false; };
+  }, [projectDir]);
+  useEffect(() => {
+    let alive = true;
+    const root = projectDir.replace(/\\/g, '/').replace(/\/+$/, '');
+    void (async () => {
+      for (const p of [root + '/.float/preview.js', root + '/preview.js']) {
+        try {
+          const raw = await api.fsRead(p);
+          if (alive) setPreviewBehavior(raw.replace(/^\uFEFF/, ''));
+          return;
+        } catch { /* 没这个文件就继续找下一个 */ }
+      }
+      if (alive) setPreviewBehavior(undefined);
     })();
     return () => { alive = false; };
   }, [projectDir]);
@@ -1497,6 +1546,8 @@ export function Workspace({ projectDir, initialFile, onOpenTarget, onExit }: Pro
                 code={cuiFile ? previewSrc : ''}
                 preview={cuiLogic}
                 data={previewData}
+                resolveAsset={resolveAsset}
+                behavior={previewBehavior}
                 frameKey={cuiFile ?? 'none'}
                 onPatch={patchCui}
               />

@@ -194,6 +194,9 @@ input:focus, select:focus, textarea:focus {
 
 /* 新建工程对话框 */
 .npd { width: 620px; }
+/* 软件形状：横屏 16:9 / 竖屏 9:16，决定左侧预览按哪个视口排版 */
+.orient-pick { display: flex; gap: 8px; }
+.orient-hint { font-size: 11.5px; color: var(--txt3); white-space: nowrap; }
 /* 模板卡片（横排容器在文件末尾 .npd-tpls） */
 .npd-tpl {
   flex: 0 0 116px; width: 116px;
@@ -2270,11 +2273,19 @@ html, body, #root {
   padding: 0 6px; cursor: pointer;
 }
 .cui-orient button.on { background: var(--acc); color: #fff; }
+/* 缩放：− 百分比 +，百分比同时是“回到适配”按钮 */
+.cui-zoom { display: flex; align-items: center; border: 1px solid var(--b2); border-radius: 6px; overflow: hidden; margin-left: 6px; }
+.cui-zoom button { border: 0; background: var(--s1); color: var(--t3); font-size: 11px; line-height: 18px; padding: 0 6px; cursor: pointer; min-width: 20px; }
+.cui-zoom button:hover { color: var(--t1); }
+.cui-zoom button.on { color: var(--t1); font-weight: 700; }
 .cui-stage {
   flex: 1; min-width: 0; min-height: 0; display: flex; align-items: center; justify-content: center;
-  padding: 10px; overflow: hidden; background: var(--s2);
+  padding: 10px; overflow: hidden; background: var(--s2); outline: none;
+  /* 放大后画布会超出舞台：这里必须真的裁住，否则会漏到下面的属性栏上 */
+  contain: paint;
 }
-.cui-stage-box { position: relative; overflow: hidden; border: 1px solid var(--b2); box-shadow: 0 2px 10px rgba(0,0,0,.08); background: var(--s1); }
+.cui-stage:focus-visible { box-shadow: inset 0 0 0 1px var(--acc); }
+.cui-stage-box { position: relative; flex: none; overflow: hidden; border: 1px solid var(--b2); box-shadow: 0 2px 10px rgba(0,0,0,.08); background: var(--s1); transition: opacity .12s ease; }
 .cui-pane-frame { display: block; width: 100%; height: 100%; border: 0; background: var(--s1); }
 .cui-pane-diags {
   flex: none; max-height: 96px; overflow: auto;

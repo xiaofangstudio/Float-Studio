@@ -23,6 +23,8 @@ export const api = {
   fsWatchStart: (project: string) =>
     invoke<{ watching: boolean; root: string }>('fs_watch_start', { project }),
   fsRead: (path: string) => invoke<string>('fs_read', { path }),
+  /** 读成 data URI：预览 iframe（srcdoc）没法按相对路径取工程内的图标/插图 */
+  fsReadUri: (path: string) => invoke<string>('fs_read_uri', { path }),
   fsWrite: (path: string, contents: string) => invoke<void>('fs_write', { path, contents }),
   /** 文件指纹（mtime+大小），用于检测磁盘内容是否被别的进程改动 */
   fsStat: (path: string) => invoke<{ mtimeMs: number; size: number; exists: boolean }>('fs_stat', { path }),

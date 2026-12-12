@@ -37,6 +37,11 @@ export type CuiPaneProps = {
   data?: CuiPreviewData;
   /** 预览结构变了（换文件）就重建 iframe */
   frameKey?: string;
+  /** 工程内资源 → data URI：srcdoc 预览按相对路径取不到工程目录里的图标/插图 */
+  resolveAsset?: (rel: string) => Promise<string | null>;
+  /** 预览行为脚本（工程里的 preview.js）：`act call xxx` 先查它注册的动作，
+   *  查不到才去调 app/*.co —— 业务写在 TypeScript 里的工程也能点得动 */
+  behavior?: string;
   /** 检查器改了属性：把这一行写回源码 */
   onPatch?: (pick: CuiPick, prop: string, value: string) => void;
 };
@@ -75,7 +80,46 @@ function pickLabel(p: CuiPick): string {
   return parts.join(' ') || '元素';
 }
 
-export function CuiPane({ code, preview, data, frameKey, onPatch }: CuiPaneProps): React.ReactElement {
+/** 预览里“人手动过”的状态：滚到哪了、输入框写了什么、焦点在哪。
+ *  换 DOM 前记下来、换完放回去 —— 否则每敲一个字符，列表就弹回顶部，
+ *  搜索框里的字也没了，看着像“完全不实时、点一下就没”。 */
+type ViewSnap = { items: { i: number; top: number; left: number; v: string | null }[]; focus: number };
+
+function snapshotView(d: Document): ViewSnap {
+  const nodes = Array.from(d.body.querySelectorAll('*'));
+  const items: ViewSnap['items'] = [];
+  nodes.forEach((el, i) => {
+    const h = el as HTMLElement;
+    const tag = el.tagName;
+    const field = tag === 'INPUT' || tag === 'TEXTAREA';
+    const top = h.scrollTop;
+    const left = h.scrollLeft;
+    const v = field ? (h as HTMLInputElement).value : null;
+    if (top > 0 || left > 0 || (v !== null && v !== '')) items.push({ i, top, left, v });
+  });
+  const active = d.activeElement;
+  const focus = active && active !== d.body ? nodes.indexOf(active) : -1;
+  return { items, focus };
+}
+
+function restoreView(d: Document, snap: ViewSnap): void {
+  const nodes = Array.from(d.body.querySelectorAll('*'));
+  for (const s of snap.items) {
+    const el = nodes[s.i] as HTMLElement | undefined;
+    if (!el) continue;
+    if (s.top) el.scrollTop = s.top;
+    if (s.left) el.scrollLeft = s.left;
+    if (s.v !== null && (el as HTMLInputElement).value !== s.v) (el as HTMLInputElement).value = s.v;
+  }
+  if (snap.focus >= 0) {
+    const f = nodes[snap.focus] as HTMLElement | undefined;
+    if (f && typeof f.focus === 'function') {
+      try { f.focus({ preventScroll: true }); } catch { /* 不可聚焦就算了 */ }
+    }
+  }
+}
+
+export function CuiPane({ code, preview, data, frameKey, resolveAsset, behavior, onPatch }: CuiPaneProps): React.ReactElement {
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const docRef = useRef<Document | null>(null);
   const hlRef = useRef<HTMLElement | null>(null);
@@ -127,14 +171,61 @@ export function CuiPane({ code, preview, data, frameKey, onPatch }: CuiPaneProps
   const tree = useMemo(() => buildCuiTree(doc), [doc]);
   const treeHtml = useMemo(() => renderCuiTree(tree), [tree]);
 
+  /* 工程内资源：Kubai 图标是 `<base>/<palette>/<rest|hover>/<name>.svg`，
+     插图是 source "/illustrations/x.png"。srcdoc 没有基准地址，只能读成 data URI 内联。 */
+  const [localAssets, setLocalAssets] = useState<Record<string, string>>({});
+  const assetCache = useRef<Record<string, string>>({});
+  const assetKeys = useMemo(() => {
+    const out = new Set<string>();
+    const push = (u: string): void => {
+      const raw = u.trim();
+      if (!raw || /^(https?:|data:|blob:|#)/i.test(raw) || /^[a-z]:/i.test(raw)) return;
+      out.add(decodeURIComponent(raw));
+    };
+    for (const m of treeHtml.matchAll(/url\((?:&quot;|"|')?([^"'()<>\s]+?)(?:&quot;|"|')?\)/g)) push(m[1]);
+    for (const m of treeHtml.matchAll(/(?:src|href)="([^"]*)"/g)) push(m[1]);
+    return [...out];
+  }, [treeHtml]);
+  const assetKeyId = assetKeys.join('|');
+  useEffect(() => {
+    if (!resolveAsset || assetKeys.length === 0) return;
+    const missing = assetKeys.filter((k) => assetCache.current[k] === undefined);
+    if (missing.length === 0) return;
+    let alive = true;
+    void (async () => {
+      const got: Record<string, string> = {};
+      for (const rel of missing) {
+        try {
+          const uri = await resolveAsset(rel);
+          if (uri) { assetCache.current[rel] = uri; got[rel] = uri; }
+          else assetCache.current[rel] = '';
+        } catch { assetCache.current[rel] = ''; }
+      }
+      if (alive && Object.keys(got).length > 0) {
+        setLocalAssets((prev) => ({ ...prev, ...got }));
+      }
+    })();
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assetKeyId, resolveAsset]);
+
   /* 图片路径用 assets 里给的内嵌图替换；文字在 parse 前就填好了。 */
   const visibleHtml = useMemo(() => {
-    const assets = data?.assets ?? {};
-    return treeHtml.replace(/(src|href)="([^"]+)"/g, (m, attr: string, url: string) => {
-      const v = assets[url];
+    const assets = { ...(data?.assets ?? {}), ...localAssets };
+    const hit = (u: string): string | undefined =>
+      assets[u] ?? assets['/' + u.replace(/^\/+/, '')] ?? assets[u.replace(/^\/+/, '')];
+    let html = treeHtml.replace(/(src|href)="([^"]*)"/g, (m, attr: string, url: string) => {
+      const v = hit(url);
       return v ? `${attr}="${escapeHtml(v)}"` : m;
     });
-  }, [treeHtml, data]);
+    /* 图标在 style 属性里，写成 url(&quot;…&quot;)；base64 只有字母数字 + / =，可直接放进引号 */
+    html = html.replace(/url\((?:&quot;|"|')?([^"'()<>\s]+?)(?:&quot;|"|')?\)/g, (m, url: string) => {
+      const v = hit(decodeURIComponent(url));
+      return v ? `url(&quot;${v}&quot;)` : m;
+    });
+    return html;
+  }, [treeHtml, data, localAssets]);
+
 
   /* 舞台按软件形状裁：横屏 16:9、竖屏 9:16。预览不再是随便拉伸的一块布。
    * 用 ResizeObserver 量可用区域，等比缩到最大不溢出的尺寸。 */
@@ -154,9 +245,132 @@ export function CuiPane({ code, preview, data, frameKey, onPatch }: CuiPaneProps
    * 缩放保留原布局，看到的才是“真窗口缩小”，而不是“窗口被捏扁”。 */
   const designW = orientation === 'portrait' ? 720 : 1280;
   const designH = orientation === 'portrait' ? 1280 : 720;
-  const scale = Math.max(0, Math.min((stage.w - 20) / designW, (stage.h - 20) / designH));
+  const fitScale = Math.max(0, Math.min((stage.w - 22) / designW, (stage.h - 22) / designH));
+
+  /* 画布：默认铺满（适配），可以再放大看细节、平移看边角。
+   *   滚轮         → 滚界面自己（列表、内容），不拦，交给 iframe
+   *   Ctrl/⌘ 滚轮  → 缩放，围着鼠标位置放大
+   *   Shift 滚轮   → 左右平移
+   *   中键 / 空格拖 → 自由平移
+   *   方向键       → 平移一档（Shift 大步）
+   *   双击         → 回到适配 */
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const zoomRef = useRef(1);
+  zoomRef.current = zoom;
+  const scale = fitScale * zoom;
   const frameW = designW * scale;
   const frameH = designH * scale;
+  /* 缩放写在 iframe 内部的 <html> 上，用 zoom 而不是 transform：
+     zoom 是布局级的，页面照旧按 1280×720 排版，只是整体画小/画大，不走合成层。
+     这样既没有“放大后画面盖到属性栏上”（iframe 视口就等于舞台，html 自己裁住溢出），
+     也没有 transform 那个“首帧不绘制、预览一片空白”的毛病。
+     平移到不了 zoom 上，用 <body> 的 relative left/top 顶——那是布局单位，要除以缩放比。 */
+  const applyView = useCallback((): void => {
+    const f = frameRef.current;
+    const d = f?.contentDocument;
+    if (!f || !d) return;
+    const el = d.documentElement;
+    const body = d.body;
+    if (!el || !body) return;
+    const s = scale > 0 ? scale : 1;
+    const vw = f.clientWidth;
+    const vh = f.clientHeight;
+    el.style.width = designW + 'px';
+    el.style.height = designH + 'px';
+    el.style.overflow = 'hidden';
+    el.style.setProperty('zoom', String(s));
+    body.style.position = 'relative';
+    body.style.left = ((vw - designW * s) / 2 + pan.x) / s + 'px';
+    body.style.top = ((vh - designH * s) / 2 + pan.y) / s + 'px';
+  }, [scale, pan.x, pan.y, designW, designH]);
+  useEffect(() => { applyView(); }, [applyView, ready, stage.w, stage.h]);
+  const resetView = useCallback((): void => {
+    zoomRef.current = 1;
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, []);
+  const zoomAt = useCallback((factor: number, cx: number, cy: number): void => {
+    const z = zoomRef.current;
+    const nz = Math.min(6, Math.max(0.1, z * factor));
+    if (nz === z) return;
+    const k = nz / z;
+    zoomRef.current = nz;
+    setZoom(nz);
+    /* 让鼠标下面那一点在缩放前后不动 */
+    setPan((p) => ({ x: p.x + (cx - p.x) * (1 - k), y: p.y + (cy - p.y) * (1 - k) }));
+  }, []);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent): void => {
+      const rect = el.getBoundingClientRect();
+      const cx = e.clientX - rect.left - rect.width / 2;
+      const cy = e.clientY - rect.top - rect.height / 2;
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        zoomAt(Math.exp(-e.deltaY * 0.0018), cx, cy);
+        return;
+      }
+      if (e.shiftKey) {
+        /* Shift 滚轮：横向平移画布（纵向滚轮也当横向用，鼠标只有一格滚轮时更顺） */
+        e.preventDefault();
+        setPan((p) => ({ x: p.x - (Math.abs(e.deltaX) > 0 ? e.deltaX : e.deltaY), y: p.y }));
+        return;
+      }
+      /* 普通滚轮不拦：让预览界面自己滚（真机里也这么滚） */
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [zoomAt]);
+
+  /* 平移：中键，或按住空格再左键拖。空格在鼠标离开预览时立刻失效，绝不吃掉打字。 */
+  const dragRef = useRef<{ id: number; x: number; y: number } | null>(null);
+  const spaceRef = useRef(false);
+  const hoverRef = useRef(false);
+  useEffect(() => {
+    const down = (e: KeyboardEvent): void => {
+      if (e.code === 'Space' && hoverRef.current) { spaceRef.current = true; e.preventDefault(); }
+    };
+    const up = (e: KeyboardEvent): void => {
+      if (e.code === 'Space') spaceRef.current = false;
+    };
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+    };
+  }, []);
+  const onStagePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
+    if (e.button !== 1 && !(e.button === 0 && spaceRef.current)) return;
+    e.preventDefault();
+    dragRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  }, []);
+  const onStagePointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
+    const d = dragRef.current;
+    if (!d || d.id !== e.pointerId) return;
+    const dx = e.clientX - d.x;
+    const dy = e.clientY - d.y;
+    d.x = e.clientX;
+    d.y = e.clientY;
+    setPan((p) => ({ x: p.x + dx, y: p.y + dy }));
+  }, []);
+  const onStagePointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
+    if (dragRef.current?.id === e.pointerId) dragRef.current = null;
+  }, []);
+  const onStageKey = useCallback((e: React.KeyboardEvent<HTMLDivElement>): void => {
+    const step = e.shiftKey ? 160 : 40;
+    const move: Record<string, [number, number]> = {
+      ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step]
+    };
+    const m = move[e.key];
+    if (!m) return;
+    e.preventDefault();
+    setPan((p) => ({ x: p.x + m[0], y: p.y + m[1] }));
+  }, []);
 
   const toastTimer = useRef<number | null>(null);
   const say = useCallback((msg: string): void => {
@@ -196,6 +410,28 @@ export function CuiPane({ code, preview, data, frameKey, onPatch }: CuiPaneProps
     if (ready) apply();
   }, [ready, apply]);
 
+  const behaviorRef = useRef<string | undefined>(undefined);
+  behaviorRef.current = behavior;
+  const runBehavior = useCallback((): void => {
+    const d = docRef.current;
+    const code = behaviorRef.current;
+    actionsRef.current = {};
+    if (!d || !code) return;
+    const host = {
+      doc: d,
+      say,
+      q: (sel: string) => d.querySelector(sel) as HTMLElement | null,
+      all: (sel: string) => Array.from(d.querySelectorAll(sel)) as HTMLElement[],
+      on: (name: string, fn: (hit: string) => void) => { actionsRef.current[name] = fn; }
+    };
+    try {
+      // eslint-disable-next-line no-new-func
+      new Function('host', `"use strict";\n${code}\n`)(host);
+    } catch (e) {
+      say('preview.js 出错：' + String(e));
+    }
+  }, [say]);
+
   /* 只换预览里的 DOM，不重载 iframe。
    * 以前 treeHtml 一变，srcDoc 就变，iframe 整页重载：886KB 的大工程每改一个字
    * 左边都会先白一下再重新长出来。现在 iframe 只在切文件时重建，结构/文字变了
@@ -205,9 +441,19 @@ export function CuiPane({ code, preview, data, frameKey, onPatch }: CuiPaneProps
     if (!d || !d.body) return;
     /* 先落样式再换 DOM：反过来会有一帧“新结构 + 旧空样式”的裸奔画面。 */
     apply();
-    if (d.body.innerHTML !== visibleHtml) d.body.innerHTML = visibleHtml;
+    if (d.body.innerHTML !== visibleHtml) {
+      /* 换结构前先把滚动、输入、焦点记下来，换完原样放回去 */
+      const snap = snapshotView(d);
+      d.body.innerHTML = visibleHtml;
+      restoreView(d, snap);
+      /* 结构被换掉，preview.js 填进去的内容就没了：立刻重跑一遍，
+         否则每改一行字，目录里的卡片和打开着的弹层都会消失。 */
+      runBehavior();
+    }
     apply();
-  }, [visibleHtml, apply]);
+    /* apply() 会重写 <body> 的 style，缩放/平移得重新落一次 */
+    applyView();
+  }, [visibleHtml, apply, applyView, runBehavior]);
 
   useEffect(() => {
     syncBody();
@@ -265,6 +511,8 @@ export function CuiPane({ code, preview, data, frameKey, onPatch }: CuiPaneProps
 
   /* 行为表变了就重挂运行时：只换监听器，不重建 iframe（预览里的输入不丢） */
   const detachRef = useRef<(() => void) | null>(null);
+  /* preview.js 注册的动作表：act call 先查这里，查不到才去调 app/*.co */
+  const actionsRef = useRef<Record<string, (hit: string) => void>>({});
   useEffect(() => {
     const d = docRef.current;
     if (!ready || !d) return;
@@ -272,11 +520,16 @@ export function CuiPane({ code, preview, data, frameKey, onPatch }: CuiPaneProps
     detachRef.current = attachCuiRuntime(d, result.behaviors, {
       say,
       call: (fn, hit) => {
+        const js = actionsRef.current[fn];
+        if (js) {
+          try { js(selectorOfHit(hit)); } catch (e) { say('⚠ ' + fn + '：' + String(e)); }
+          return;
+        }
         /* Copper 函数：把被点元素的选择器传进去（#id 优先） */
         const main = Object.keys(logicRef.current).find((k) => k.replace(/\\/g, '/') === 'app/main.co')
           ?? Object.keys(logicRef.current)[0];
         if (!main) {
-          say('act call ' + fn + '：这个工程还没有前端逻辑文件（app/main.co）');
+          say('act call ' + fn + '：工程里既没有 preview.js 这个动作，也没有 app/main.co');
           return;
         }
         callCopperFn(logicRef.current, main.replace(/\\/g, '/'), fn, selectorOfHit(hit), (m) => say('⚠ ' + m));
@@ -288,6 +541,13 @@ export function CuiPane({ code, preview, data, frameKey, onPatch }: CuiPaneProps
     };
   }, [ready, result, say]);
 
+  /* 跑工程的预览行为脚本。走父窗口的 Function，把 iframe 的 document 递进去 ——
+   * Tauri 的 CSP 会把 srcdoc 里的内联 <script> 静默拦掉，这条路才稳定。 */
+  useEffect(() => {
+    if (!ready) { actionsRef.current = {}; return; }
+    runBehavior();
+  }, [ready, behavior, runBehavior]);
+
   const attach = useCallback((): void => {
     const d = frameRef.current?.contentDocument;
     if (!d) return;
@@ -297,9 +557,10 @@ export function CuiPane({ code, preview, data, frameKey, onPatch }: CuiPaneProps
     apply();
     if (d.body.innerHTML !== visibleHtml) d.body.innerHTML = visibleHtml;
     apply();
+    applyView();
     d.addEventListener('click', onDocClick, true);
     injectBridge();
-  }, [onDocClick, apply, injectBridge, visibleHtml]);
+  }, [onDocClick, apply, applyView, injectBridge, visibleHtml]);
 
   useEffect(() => { setReady(false); setPick(null); }, [frameKey]);
 
@@ -335,31 +596,50 @@ export function CuiPane({ code, preview, data, frameKey, onPatch }: CuiPaneProps
             title="竖屏 9:16"
           >9:16</button>
         </div>
+        <div className="cui-zoom">
+          <button onClick={() => zoomAt(1 / 1.25, 0, 0)} title="缩小（Ctrl+滚轮向下）">−</button>
+          <button
+            className={zoom === 1 ? 'on' : ''}
+            onClick={resetView}
+            title="回到适配（双击预览也行）"
+          >{Math.round(scale * 100)}%</button>
+          <button onClick={() => zoomAt(1.25, 0, 0)} title="放大（Ctrl+滚轮向上）">+</button>
+        </div>
         {errors.length > 0 && <span className="cui-badge err">{errors.length} 个错误</span>}
         {result.diags.length > errors.length && (
           <span className="cui-badge warn">{result.diags.length - errors.length} 个提示</span>
         )}
       </div>
 
-      <div className="cui-stage" ref={stageRef}>
+      <div
+        className="cui-stage"
+        ref={stageRef}
+        tabIndex={0}
+        title="滚轮滚界面 · Ctrl+滚轮缩放 · Shift+滚轮左右平移 · 中键或空格拖拽平移 · 双击回到适配"
+        onMouseEnter={() => { hoverRef.current = true; }}
+        onMouseLeave={() => { hoverRef.current = false; spaceRef.current = false; }}
+        onPointerDown={onStagePointerDown}
+        onPointerMove={onStagePointerMove}
+        onPointerUp={onStagePointerUp}
+        onPointerCancel={onStagePointerUp}
+        onKeyDown={onStageKey}
+        onDoubleClick={resetView}
+      >
         <div
           className="cui-stage-box"
-          style={frameW > 0 && frameH > 0 ? { width: frameW, height: frameH } : { opacity: 0 }}
+          style={{ width: '100%', height: '100%', opacity: ready && frameW > 0 ? 1 : 0 }}
         >
           <iframe
             ref={frameRef}
             key={frameKey ?? 'default'}
             className="cui-pane-frame"
             title="Copper UI 预览"
-            style={{
-              width: designW,
-              height: designH,
-              transform: `scale(${scale})`,
-              transformOrigin: 'top left'
-            }}
+            /* 缩放不作用在 iframe 外层：iframe 一旦被 transform/zoom 就会变成独立合成层，
+               WebView2 不认祖先的 overflow，放大后画面会盖到下面的属性栏上。
+               所以 iframe 只铺满舞台，真正的缩放写在它内部 <html> 上（见 applyView）。 */
             srcDoc={srcDoc}
             sandbox="allow-same-origin allow-scripts"
-            onLoad={() => { setReady(true); attach(); }}
+            onLoad={() => { attach(); setReady(true); }}
           />
         </div>
       </div>

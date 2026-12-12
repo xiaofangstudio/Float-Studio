@@ -113,6 +113,7 @@ function NewProjectDialog({ preset, onClose, onOpenProject }: {
   const [tplId, setTplId] = useState(preset.id);
   const [name, setName] = useState(preset.name);
   const [loc, setLoc] = useState('');
+  const [orient, setOrient] = useState<'landscape' | 'portrait'>('landscape');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
@@ -122,6 +123,8 @@ function NewProjectDialog({ preset, onClose, onOpenProject }: {
   }, []);
 
   const tpl = TEMPLATES.find((t) => t.id === tplId) ?? TEMPLATES[0];
+  /** 带界面的模板才问形状：.cui 软件是横屏还是竖屏，预览按这个比例摆 */
+  const hasCui = Object.keys(tpl.files).some((k) => k.endsWith('.cui'));
 
   const browse = async (): Promise<void> => {
     const dir = await api.pickFolder('选择工程存放文件夹');
@@ -139,7 +142,24 @@ function NewProjectDialog({ preset, onClose, onOpenProject }: {
     try {
       const files: Record<string, string> = {};
       for (const [k, v] of Object.entries(tpl.files)) {
-        files[k] = k === 'project.json' ? v.replace(/"name": "[^"]*"/, `"name": "${name.trim()}"`) : v;
+        if (k === 'project.json') {
+          try {
+            const j = JSON.parse(v) as Record<string, unknown>;
+            j.name = name.trim();
+            if (hasCui) j.orientation = orient;
+            files[k] = JSON.stringify(j, null, 2) + '\n';
+          } catch {
+            files[k] = v.replace(/"name": "[^"]*"/, `"name": "${name.trim()}"`);
+          }
+        } else {
+          files[k] = v;
+        }
+      }
+      /* 带界面的模板：顺手放一份预览数据，{{占位}} 有值、形状先定好，
+         打开工程左边就是像真机的界面，而不是一堆花括号。 */
+      if (hasCui && !Object.keys(files).some((k) => k.endsWith('preview.json'))) {
+        files['.float/preview.json'] =
+          JSON.stringify({ orientation: orient, values: {} }, null, 2) + '\n';
       }
       const projDir = await api.projectNew(loc, name.trim(), files);
       /* 带界面的模板：建完直接把 .cui 打开，工程里左边就是实时预览 */
@@ -178,6 +198,24 @@ function NewProjectDialog({ preset, onClose, onOpenProject }: {
           <label>工程名称</label>
           <input type="text" className="grow" value={name} onChange={(e) => setName(e.target.value)} placeholder="我的脚本" />
         </div>
+        {hasCui && (
+          <div className="form-row">
+            <label>软件形状</label>
+            <div className="orient-pick">
+              <button
+                className={`btn ${orient === 'landscape' ? 'primary' : ''}`}
+                onClick={() => setOrient('landscape')}
+              >横屏 16:9</button>
+              <button
+                className={`btn ${orient === 'portrait' ? 'primary' : ''}`}
+                onClick={() => setOrient('portrait')}
+              >竖屏 9:16</button>
+            </div>
+            <span className="orient-hint">
+              {orient === 'landscape' ? '左侧预览按 1280×720 排版' : '左侧预览按 720×1280 排版'}
+            </span>
+          </div>
+        )}
         <div className="form-row">
           <label>存放位置</label>
           <input type="text" className="grow" value={loc} onChange={(e) => setLoc(e.target.value)} placeholder="选择文件夹……" />
